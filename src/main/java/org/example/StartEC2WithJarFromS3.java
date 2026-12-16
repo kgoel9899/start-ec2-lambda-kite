@@ -23,6 +23,14 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
                          System.getenv("SUBNET_ID_B"),
                          System.getenv("SUBNET_ID_C")};
     private static final String IAM_INSTANCE_PROFILE_ARN = System.getenv("IAM_INSTANCE_PROFILE_ARN");
+    /**
+     * Allocation ID (eipalloc-...) of the Elastic IP registered with Kite as the static IP.
+     * Kite only accepts API orders from a registered IP, and every morning's instance would
+     * otherwise get a new public IP. Leave unset to skip the association.
+     */
+    private static final String ELASTIC_IP_ALLOCATION_ID = System.getenv("ELASTIC_IP_ALLOCATION_ID");
+    private static final long RUNNING_TIMEOUT_MILLIS = 120_000;
+    private static final long POLL_MILLIS = 5_000;
     private static final Logger logger = LoggerFactory.getLogger(StartEC2WithJarFromS3.class);
 
     @Override
@@ -101,9 +109,13 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
                             .instances()
                             .get(0);
                     String az = instance.placement().availabilityZone();
-                    return "Started EC2 instance with ID: " + instanceId +
+                    String started = "Started EC2 instance with ID: " + instanceId +
                             " in subnet: " + subnetId +
                             " (AZ: " + az + ")";
+                    logger.info(started);
+                    // Outside the per-subnet retry on purpose: the instance is already running,
+                    // and a failed association must not launch a second one.
+                    return started + attachElasticIp(ec2, instanceId);
                 } catch (Ec2Exception e) {
                     logger.error(
                             "EC2 launch failed in subnet {} due to an error: {}",
@@ -115,5 +127,52 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
             }
         }
         throw new RuntimeException("EC2 launch failed entirely");
+    }
+
+    /**
+     * Attaches the static Elastic IP once the instance is running (AWS refuses it while the
+     * instance is pending). The app only starts after user data has updated packages and
+     * installed Java, so the IP is in place before it opens any connection to Kite.
+     * Never throws: the instance stays up even if the IP could not be attached.
+     */
+    private String attachElasticIp(Ec2Client ec2, String instanceId) {
+        if (ELASTIC_IP_ALLOCATION_ID == null || ELASTIC_IP_ALLOCATION_ID.isBlank()) {
+            logger.warn("ELASTIC_IP_ALLOCATION_ID is not set; the instance keeps a random public IP and Kite will refuse orders from it");
+            return ", no Elastic IP configured";
+        }
+        try {
+            long deadline = System.currentTimeMillis() + RUNNING_TIMEOUT_MILLIS;
+            InstanceStateName state = InstanceStateName.PENDING;
+            while (System.currentTimeMillis() < deadline) {
+                state = ec2.describeInstances(DescribeInstancesRequest.builder().instanceIds(instanceId).build())
+                        .reservations().get(0).instances().get(0).state().name();
+                if (state == InstanceStateName.RUNNING) break;
+                if (state != InstanceStateName.PENDING) {
+                    logger.error("Instance {} is {} instead of running; not attaching the Elastic IP", instanceId, state);
+                    return ", Elastic IP NOT attached (instance " + state + ")";
+                }
+                Thread.sleep(POLL_MILLIS);
+            }
+            if (state != InstanceStateName.RUNNING) {
+                logger.error("Instance {} was not running after {} s; not attaching the Elastic IP", instanceId, RUNNING_TIMEOUT_MILLIS / 1000);
+                return ", Elastic IP NOT attached (instance still pending)";
+            }
+            AssociateAddressResponse assoc = ec2.associateAddress(AssociateAddressRequest.builder()
+                    .allocationId(ELASTIC_IP_ALLOCATION_ID)
+                    .instanceId(instanceId)
+                    .allowReassociation(true)   // take it over from yesterday's instance if it is still attached
+                    .build());
+            String ip = ec2.describeAddresses(DescribeAddressesRequest.builder()
+                            .allocationIds(ELASTIC_IP_ALLOCATION_ID).build())
+                    .addresses().get(0).publicIp();
+            logger.info("Attached Elastic IP {} ({}) to {}, association {}", ip, ELASTIC_IP_ALLOCATION_ID, instanceId, assoc.associationId());
+            return ", Elastic IP " + ip + " attached";
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ", Elastic IP NOT attached (interrupted)";
+        } catch (Exception e) {
+            logger.error("Could not attach Elastic IP {} to {}: {}", ELASTIC_IP_ALLOCATION_ID, instanceId, e.getMessage());
+            return ", Elastic IP NOT attached: " + e.getMessage();
+        }
     }
 }
