@@ -45,7 +45,7 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
                 "runuser -l ec2-user -c 'cd /home/ec2-user && aws s3 cp --region ap-south-1 " + S3_JAR_PATH + " app.jar" +
                 " && export KITE_API_KEY=$(aws ssm get-parameter --region ap-south-1 --name /kite/api-key --with-decryption --query Parameter.Value --output text)" +
                 " && export KITE_API_SECRET=$(aws ssm get-parameter --region ap-south-1 --name /kite/api-secret --with-decryption --query Parameter.Value --output text)" +
-                " && nohup java -jar app.jar --spring.profiles.active=prod > app.log 2>&1 &' \n" +
+                " && nohup java -Xmx1g -jar app.jar --spring.profiles.active=prod > app.log 2>&1 &' \n" +
                 "\n" +
                 "# Create shutdown script\n" +
                 "cat << 'EOF' > /home/ec2-user/upload-log.sh\n" +
