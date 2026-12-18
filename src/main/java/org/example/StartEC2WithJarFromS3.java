@@ -16,6 +16,8 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
     private static final String INSTANCE_TYPE = System.getenv("INSTANCE_TYPE");
     private static final String S3_PATH = System.getenv("S3_PATH");
     private static final String S3_JAR_PATH = System.getenv("S3_JAR_PATH");
+    /** s3:// path of the https keystore (kite-ui.p12). Leave unset to run the page on plain http. */
+    private static final String S3_KEYSTORE_PATH = System.getenv("S3_KEYSTORE_PATH");
     private static final String KEY_NAME = System.getenv("KEY_NAME");
     private static final String SECURITY_GROUP_ID = System.getenv("SECURITY_GROUP_ID");
     private static final String[] SUBNET_IDS =
@@ -40,12 +42,30 @@ public class StartEC2WithJarFromS3 implements RequestHandler<Object, String> {
                 "set -x\n" +
                 "dnf update -y\n" +
                 "dnf install -y java-17-amazon-corretto-headless\n" +
-                // The Kite key and secret live in SSM Parameter Store, not in the jar. They are read
-                // inside ec2-user's shell, so the set -x trace above never prints their values.
-                "runuser -l ec2-user -c 'cd /home/ec2-user && aws s3 cp --region ap-south-1 " + S3_JAR_PATH + " app.jar" +
-                " && export KITE_API_KEY=$(aws ssm get-parameter --region ap-south-1 --name /kite/api-key --with-decryption --query Parameter.Value --output text)" +
-                " && export KITE_API_SECRET=$(aws ssm get-parameter --region ap-south-1 --name /kite/api-secret --with-decryption --query Parameter.Value --output text)" +
-                " && nohup java -Xmx1g -jar app.jar --spring.profiles.active=prod > app.log 2>&1 &' \n" +
+                // The Kite key and secret, the page login and the https keystore password live in SSM
+                // Parameter Store, not in the jar. start-app.sh reads them inside ec2-user's shell, so the
+                // set -x trace above never prints their values. https is turned on only when the keystore
+                // was downloaded, so a missing certificate never stops the day's trading.
+                "cat << 'EOF' > /home/ec2-user/start-app.sh\n" +
+                "#!/bin/bash\n" +
+                "cd /home/ec2-user\n" +
+                "param() { aws ssm get-parameter --region ap-south-1 --name \"$1\" --with-decryption --query Parameter.Value --output text 2>/dev/null; }\n" +
+                "aws s3 cp --region ap-south-1 \"$1\" app.jar || exit 1\n" +
+                "export KITE_API_KEY=$(param /kite/api-key)\n" +
+                "export KITE_API_SECRET=$(param /kite/api-secret)\n" +
+                "export KITE_UI_USERNAME=$(param /kite/ui-username)\n" +
+                "export KITE_UI_PASSWORD=$(param /kite/ui-password)\n" +
+                "if [ -n \"$2\" ] && aws s3 cp --region ap-south-1 \"$2\" kite-ui.p12; then\n" +
+                "  export SERVER_SSL_ENABLED=true\n" +
+                "  export SERVER_SSL_KEY_STORE=/home/ec2-user/kite-ui.p12\n" +
+                "  export SERVER_SSL_KEY_STORE_TYPE=PKCS12\n" +
+                "  export SERVER_SSL_KEY_STORE_PASSWORD=$(param /kite/tls-keystore-password)\n" +
+                "fi\n" +
+                "nohup java -Xmx1g -jar app.jar --spring.profiles.active=prod > app.log 2>&1 &\n" +
+                "EOF\n" +
+                "chmod +x /home/ec2-user/start-app.sh\n" +
+                "chown ec2-user:ec2-user /home/ec2-user/start-app.sh\n" +
+                "runuser -l ec2-user -c '/home/ec2-user/start-app.sh " + S3_JAR_PATH + " " + (S3_KEYSTORE_PATH == null ? "" : S3_KEYSTORE_PATH) + "'\n" +
                 "\n" +
                 "# Create shutdown script\n" +
                 "cat << 'EOF' > /home/ec2-user/upload-log.sh\n" +
